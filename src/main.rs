@@ -1,164 +1,137 @@
-//! SigmaOS-systemd-coredump — CLI over the persistent coredump store.
+//! SigmaOS-systemd-coredump — coredumpctl CLI.
 //!
 //! Commands:
-//!   coredump add <id> <name> [kind] [detail]
-//!   coredump list
-//!   event add <id> <subject> [detail] [timestamp]
-//!   event list
-//!   stats
+//!   list [match]     list coredumps (optional exe/pid filter)
+//!   info <match>     show coredump details
+//!   get <match> <key>  single info field
+//!   debug <match>    run coredumpctl debug (gdb)
+//!   dump <match> [file]  extract core file
+//!   journal          systemd-coredump journal entries
 //!
-//! Store location: `--store PATH`, `$SIGMAOS_SYSTEMD_COREDUMP_STORE`, else
-//! `$XDG_STATE_HOME/sigmaos/systemd-coredump.db`.
+//! Env: SIGMAOS_COREDUMPCTL.
 
-use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use systemd_coredump::{Coredump, Event, SystemdCoredump};
+use systemd_coredump::{available, debug_argv, dump_argv, info, info_get, journal_entries, list};
 
 fn fail(msg: impl std::fmt::Display) -> ExitCode {
-    eprintln!("sigmaos-systemd-coredump: {msg}");
-    ExitCode::FAILURE
+    eprintln!("sigmaos-coredump: {msg}");
+    ExitCode::from(1)
 }
 
-fn usage() -> ! {
-    eprintln!(
-        "usage: sigmaos-systemd-coredump [--store PATH] <command>\n\
-         \n\
-         commands:\n\
-         \x20 coredump add <id> <name> [kind] [detail]\n\
-         \x20 coredump list\n\
-         \x20 event add <id> <subject> [detail] [timestamp]\n\
-         \x20 event list\n\
-         \x20 stats"
-    );
-    std::process::exit(2);
+fn usage() -> ExitCode {
+    eprintln!("usage: sigmaos-coredump <list|info|get|debug|dump|journal> ...");
+    ExitCode::from(2)
 }
 
-fn store_path(args: &[String]) -> Result<(PathBuf, Vec<String>), ExitCode> {
-    let mut path = std::env::var("SIGMAOS_SYSTEMD_COREDUMP_STORE")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| {
-            std::env::var("XDG_STATE_HOME")
-                .ok()
-                .map(|d| PathBuf::from(d).join("sigmaos/systemd-coredump.db"))
-        })
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".local/state/sigmaos/systemd-coredump.db"))
-        })
-        .unwrap_or_else(|| PathBuf::from("systemd-coredump.db"));
-    let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--store" {
-            match it.next() {
-                Some(p) => path = PathBuf::from(p),
-                None => return Err(fail("--store requires a path")),
-            }
-        } else {
-            rest.push(a.clone());
-        }
+fn need() -> Result<(), ExitCode> {
+    if available() {
+        Ok(())
+    } else {
+        Err(fail("coredumpctl not available"))
     }
-    Ok((path, rest))
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        usage();
-    }
-    let (path, rest) = match store_path(&args) {
-        Ok(v) => v,
-        Err(code) => return code,
+    let Some(cmd) = args.first() else {
+        return usage();
     };
-    let mut store = match SystemdCoredump::load_from(&path) {
-        Ok(s) => s,
-        Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
-    };
-    let (cmd, rest) = match rest.split_first() {
-        Some((c, sub)) => (c.as_str(), sub),
-        None => usage(),
-    };
-
-    let mut dirty = false;
-    match cmd {
-        "coredump" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, name) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(n)) => (i.clone(), n.clone()),
-                    _ => usage(),
-                };
-                let kind = rest.get(3).cloned().unwrap_or_else(|| "default".into());
-                let detail = rest.get(4).cloned().unwrap_or_default();
-                match store.add_coredump(Coredump {
-                    id,
-                    name,
-                    kind,
-                    detail,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
-                }
+    match cmd.as_str() {
+        "list" => {
+            if let Err(e) = need() {
+                return e;
             }
-            Some("list") => {
-                for it in store.coredumps() {
-                    println!("{}\t{}\t{}\t{}", it.id, it.name, it.kind, it.detail);
+            match list() {
+                Ok(cs) => {
+                    if cs.is_empty() {
+                        println!("no coredumps");
+                    } else {
+                        for c in cs {
+                            println!(
+                                "{} pid={} {} {} {} {}",
+                                c.time,
+                                c.pid,
+                                c.signal,
+                                if c.has_core() { "core" } else { "----" },
+                                c.exe,
+                                c.size
+                            );
+                        }
+                    }
+                    ExitCode::SUCCESS
                 }
+                Err(e) => fail(e),
             }
-            _ => usage(),
-        },
-        "event" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, subject) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(s)) => (i.clone(), s.clone()),
-                    _ => usage(),
-                };
-                let detail = rest.get(3).cloned().unwrap_or_default();
-                let timestamp = match rest.get(4) {
-                    Some(t) => match t.parse::<u64>() {
-                        Ok(v) => v,
-                        Err(_) => return fail(format!("invalid timestamp: {t}")),
-                    },
-                    None => now(),
-                };
-                match store.add_event(Event {
-                    id,
-                    subject,
-                    detail,
-                    timestamp,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
-                }
-            }
-            Some("list") => {
-                for e in store.events() {
-                    println!("{}\t{}\t{}\t{}", e.id, e.subject, e.timestamp, e.detail);
-                }
-            }
-            _ => usage(),
-        },
-        "stats" => {
-            println!("coredumps: {}", store.coredump_count());
-            println!("events: {}", store.event_count());
         }
+        "info" => {
+            let Some(spec) = args.get(1) else {
+                return usage();
+            };
+            if let Err(e) = need() {
+                return e;
+            }
+            match info(spec) {
+                Ok(kv) => {
+                    for (k, v) in kv {
+                        println!("{k}: {v}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+        "get" => {
+            let (Some(spec), Some(key)) = (args.get(1), args.get(2)) else {
+                return usage();
+            };
+            if let Err(e) = need() {
+                return e;
+            }
+            match info(spec).map(|kv| info_get(&kv, key).map(str::to_string)) {
+                Ok(Some(v)) => {
+                    println!("{v}");
+                    ExitCode::SUCCESS
+                }
+                Ok(None) => fail(format!("no field '{key}'")),
+                Err(e) => fail(e),
+            }
+        }
+        "debug" | "dump" => {
+            let Some(spec) = args.get(1) else {
+                return usage();
+            };
+            if let Err(e) = need() {
+                return e;
+            }
+            let argv = if cmd == "debug" {
+                debug_argv(spec)
+            } else {
+                dump_argv(spec, args.get(2).map(String::as_str))
+            };
+            match std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .status()
+            {
+                Ok(s) => {
+                    if s.success() {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(1)
+                    }
+                }
+                Err(e) => fail(e),
+            }
+        }
+        "journal" => match journal_entries() {
+            Ok(lines) => {
+                for l in lines {
+                    println!("{l}");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(e),
+        },
         _ => usage(),
     }
-
-    if dirty {
-        if let Err(e) = store.save_to(&path) {
-            return fail(format!("cannot save {}: {e}", path.display()));
-        }
-    }
-    ExitCode::SUCCESS
 }
