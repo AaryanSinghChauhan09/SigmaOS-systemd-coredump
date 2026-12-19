@@ -1,6 +1,6 @@
 ---
 name: sigmaos-systemd-coredump-maintenance
-description: Maintain SigmaOS-systemd-coredump (system): systemd coredump
+description: "Maintain SigmaOS-systemd-coredump (system): systemd coredump"
 ---
 
 # SigmaOS-systemd-coredump Maintenance & Parity Skill
