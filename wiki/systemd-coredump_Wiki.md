@@ -4,7 +4,7 @@ systemd coredump
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-systemd-coredump`
 - **Maturity:** Implemented
 - **Language:** rust
 
